@@ -1,0 +1,107 @@
+workflows:
+  build-ios:
+    name: Build Amethyst iOS (IPA + TrollStore TIPA)
+    max_build_duration: 120
+    instance_type: macos_sonoma_xcode
+
+    environment:
+      vars:
+        RELEASE: "1"
+        PLATFORM: "2"
+        GITHUB_TOKEN: ""  # set in Codemagic UI for MobileGlues download
+      xcode: 16
+
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+
+    scripts:
+      - name: Install build dependencies
+        script: |
+          brew update
+          brew install cmake ldid make temurin@8 wget
+
+      - name: Select Xcode
+        script: |
+          if [ -d "/Applications/Xcode_16.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer
+          elif [ -d "/Applications/Xcode.app" ]; then
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          fi
+          xcodebuild -version
+
+      - name: Configure Java 8
+        script: |
+          export JAVA_HOME=$(/usr/libexec/java_home -v 1.8 2>/dev/null || echo "/Library/Java/JavaVirtualMachines/temurin-8.jdk/Contents/Home")
+          echo "JAVA_HOME=$JAVA_HOME" >> $CM_ENV
+          export BOOTJDK=$JAVA_HOME/bin
+          echo "BOOTJDK=$BOOTJDK" >> $CM_ENV
+          $BOOTJDK/javac -version
+
+      - name: Setup environment
+        script: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "PATH=$PATH" >> $CM_ENV
+          mkdir -p mobileglues-artifact
+
+      - name: Download MobileGlues
+        script: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          mkdir -p mobileglues-artifact
+          if [ -n "$GITHUB_TOKEN" ]; then
+            cd mobileglues-artifact
+            gh run download 22014226012 --repo MobileGL-Dev/MobileGlues --name MobileGlues-iOS-dylib --dir . 2>/dev/null || \
+            curl -L -H "Authorization: token $GITHUB_TOKEN" \
+              -o mg.zip "https://api.github.com/repos/MobileGL-Dev/MobileGlues/actions/artifacts/5510020012/zip" && \
+            python3 -c "import zipfile; zipfile.ZipFile('mg.zip').extractall('.')" && \
+            rm -f mg.zip
+          else
+            echo "GITHUB_TOKEN not set — MobileGlues must already be in Natives/resources/Frameworks/"
+          fi
+          ls -la mobileglues-artifact/
+
+      - name: Build native, Java, JRE, assets
+        script: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          export BOOTJDK=$(/usr/libexec/java_home -v 1.8 2>/dev/null || echo "/Library/Java/JavaVirtualMachines/temurin-8.jdk/Contents/Home")/bin
+          export IPHONEOS_DEPLOYMENT_TARGET=14.0
+          gmake -j$(sysctl -n hw.logicalcpu) RELEASE=$RELEASE native java jre 2>&1
+
+      - name: Build payload + package (standard IPA)
+        script: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          gmake -j$(sysctl -n hw.logicalcpu) RELEASE=$RELEASE dsym package 2>&1
+
+      - name: Build TrollStore TIPA
+        script: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          gmake -j$(sysctl -n hw.logicalcpu) RELEASE=$RELEASE dsym package TROLLSTORE_JIT_ENT=1 2>&1
+
+    artifacts:
+      - artifacts/*.ipa
+      - artifacts/*.tipa
+      - artifacts/AngelAuraAmethyst.dSYM
+      - artifacts/java_runtimes.zip
+      - build.log
+
+    publishing:
+      github_releases:
+        - name: Amethyst iOS VulkanMod
+          tag_prefix: v
+          draft: true
+          artifacts:
+            - artifacts/*.ipa
+            - artifacts/*.tipa
+            - artifacts/AngelAuraAmethyst.dSYM.zip
+          api_key: ""  # set in Codemagic UI
+      email:
+        recipients:
+          - ""  # set in Codemagic UI
+        notify:
+          success: false
+          failure: true
